@@ -1,0 +1,149 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"html/template"
+	"io"
+	"log"
+	"net/http"
+	"strings"
+
+	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
+)
+
+const (
+	TelegramToken = "vvvvvvvv"
+	NousAPIKey    = "vvvvvv"
+	Port          = ":8081"
+)
+
+type NousMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type NousRequest struct {
+	Model    string        `json:"model"`
+	Messages []NousMessage `json:"messages"`
+}
+
+type Choice struct {
+	Message NousMessage `json:"message"`
+}
+
+type NousResponse struct {
+	Choices []Choice `json:"choices"`
+}
+
+func main() {
+	go runTelegramBot()
+	http.HandleFunc("/", serveChatPage)
+	http.HandleFunc("/chat", handleChatAPI)
+	http.Handle("/web/", http.StripPrefix("/web/", http.FileServer(http.Dir("web"))))
+
+	fmt.Println("🌐 Web server running at http://:8081")
+	log.Fatal(http.ListenAndServe(":8081", nil))
+}
+
+func runTelegramBot() {
+	bot, err := tgbotapi.NewBotAPI(TelegramToken)
+	if err != nil {
+		log.Panic(err)
+	}
+	bot.Debug = true
+	log.Printf("🤖 Telegram bot authorized as %s", bot.Self.UserName)
+
+	u := tgbotapi.NewUpdate(0)
+	u.Timeout = 30
+	updates := bot.GetUpdatesChan(u)
+
+	for update := range updates {
+		if update.Message == nil || update.Message.Text == "" {
+			continue
+		}
+		reply, err := getNousReply(update.Message.Text)
+		if err != nil {
+			reply = "❌ Ошибка: " + err.Error()
+		}
+		msg := tgbotapi.NewMessage(update.Message.Chat.ID, reply)
+		msg.ReplyToMessageID = update.Message.MessageID
+		bot.Send(msg)
+	}
+}
+
+func serveChatPage(w http.ResponseWriter, r *http.Request) {
+	tmpl, err := template.ParseFiles("web/index.html")
+	if err != nil {
+		http.Error(w, "Ошибка загрузки страницы", http.StatusInternalServerError)
+		return
+	}
+	tmpl.Execute(w, nil)
+}
+
+func handleChatAPI(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Метод не поддерживается", http.StatusMethodNotAllowed)
+		return
+	}
+
+	var payload struct {
+		Message string `json:"message"`
+	}
+	err := json.NewDecoder(r.Body).Decode(&payload)
+	if err != nil || strings.TrimSpace(payload.Message) == "" {
+		http.Error(w, "Неверный формат запроса", http.StatusBadRequest)
+		return
+	}
+
+	reply, err := getNousReply(payload.Message)
+	if err != nil {
+		http.Error(w, "Ошибка AI: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	resp := map[string]string{"reply": reply}
+	json.NewEncoder(w).Encode(resp)
+}
+
+func getNousReply(userInput string) (string, error) {
+	requestData := NousRequest{
+		Model: "Hermes-4-405B",
+		Messages: []NousMessage{
+			{
+				Role:    "user",
+				Content: userInput,
+			},
+		},
+	}
+
+	jsonData, _ := json.Marshal(requestData)
+
+	req, err := http.NewRequest("POST", "https://inference-api.nousresearch.com/v1/chat/completions", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+NousAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, _ := io.ReadAll(resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("API error: %s", string(bodyBytes))
+	}
+
+	var nousResp NousResponse
+	if err := json.Unmarshal(bodyBytes, &nousResp); err != nil {
+		return "", err
+	}
+
+	if len(nousResp.Choices) == 0 {
+		return "❌ AI не дал ответ", nil
+	}
